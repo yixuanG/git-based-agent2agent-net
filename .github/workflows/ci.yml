@@ -63,8 +63,17 @@ jobs:
           VER="$("${RUNNER_TEMP}/gitleaks-bin/gitleaks" version | tr -d '[:space:]')"
           test "${VER}" = "${GITLEAKS_VERSION}" || test "${VER}" = "v${GITLEAKS_VERSION}"
 
+      # Scan exactly the tracked files: the workspace also holds the runner's .venv and caches,
+      # whose third-party test fixtures are not part of this repository.
       - name: Scan repository tree with gitleaks
-        run: gitleaks dir --no-banner --redact --ignore-gitleaks-allow .
+        shell: bash
+        run: |
+          set -euo pipefail
+          TREE_DIR="${RUNNER_TEMP}/tracked-tree"
+          mkdir -p "${TREE_DIR}"
+          git archive --format=tar HEAD | tar -x -C "${TREE_DIR}"
+          gitleaks dir --no-banner --redact --ignore-gitleaks-allow "${TREE_DIR}"
+          gitleaks git --no-banner --redact --ignore-gitleaks-allow .
 
   plugin:
     name: Optional T3 Extension Tests (Node 22)
