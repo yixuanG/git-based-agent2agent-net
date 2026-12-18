@@ -1,0 +1,20 @@
+{
+  "id": "team-share",
+  "apiVersion": 6,
+  "name": "Team Share",
+  "version": "1.4.0",
+  "description": "Lock or unlock sharing per thread in T3. Push, pull, fork and manage projects from a collapsible icon-only rail. All actions go through local team-git checks.",
+  "author": "team-git",
+  "locales": {
+    "zh": {
+      "name": "团队接力 Team Share",
+      "description": "在 T3 内按对话解锁或上锁。可折叠的右侧图标栏支持推送、拉取、接力与项目管理，所有操作均经本机 team-git 检查。"
+    }
+  },
+  "permissions": ["ui", "agent", "server"],
+  "entries": {
+    "web": ["web.js"],
+    "styles": ["styles.css"],
+    "server": "server.mjs"
+  }
+}

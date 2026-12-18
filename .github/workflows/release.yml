@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Scan & Verify Artifacts
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --dev
+
+      - name: Read version and verify tag alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(uv run python -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF#refs/tags/v}"
+            if [ "${TAG_VER}" != "${VERSION}" ]; then
+              echo "ERROR: tag v${TAG_VER} does not match pyproject.toml version ${VERSION}" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Install pinned gitleaks (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="$(grep -E '^GITLEAKS_VERSION=' ci/gitleaks-checksums.txt | cut -d= -f2)"
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          TMP_DIR="$(mktemp -d)"
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          PINNED_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+${ARCHIVE}\$" ci/gitleaks-checksums.txt || true)"
+          if [ -z "${PINNED_LINE}" ]; then
+            echo "ERROR: missing offline-pinned SHA-256 for ${ARCHIVE} in ci/gitleaks-checksums.txt" >&2
+            exit 1
+          fi
+          echo "${PINNED_LINE}" > "${TMP_DIR}/expected.sha256"
+          (cd "${TMP_DIR}" && sha256sum -c expected.sha256)
+          mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
+          chmod +x "${RUNNER_TEMP}/gitleaks-bin/gitleaks"
+          echo "${RUNNER_TEMP}/gitleaks-bin" >> "${GITHUB_PATH}"
+          VER="$("${RUNNER_TEMP}/gitleaks-bin/gitleaks" version | tr -d '[:space:]')"
+          test "${VER}" = "${GITLEAKS_VERSION}" || test "${VER}" = "v${GITLEAKS_VERSION}"
+
+      - name: Verify public tree hygiene, version sync & test partition
+        run: |
+          uv run python ci/verify_public_tree.py
+          uv run python ci/verify_test_partition.py --strict
+
+      - name: Scan repository tree and full Git history with gitleaks
+        run: |
+          gitleaks dir --no-banner --redact --ignore-gitleaks-allow .
+          gitleaks git --no-banner --redact --ignore-gitleaks-allow .
+
+      - name: Build Python wheel and sdist
+        run: uv build --out-dir dist
+
+      - name: Package optional T3 extension archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          uv run python - "${VERSION}" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          ver = sys.argv[1]
+          src = Path("t3x-team-share")
+          out = Path("dist") / f"t3x-team-share-{ver}.zip"
+          with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(src.rglob("*")):
+                  rel = path.relative_to(src)
+                  if path.is_symlink() or any(part.startswith(".") for part in rel.parts):
+                      continue
+                  if path.is_file():
+                      zf.write(path, Path("t3x-team-share") / rel)
+          print(f"Packaged {out}")
+          PY
+
+      - name: Scan unpacked wheel, sdist, and extension archive with gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCAN_DIR="$(mktemp -d)"
+          mkdir -p "${SCAN_DIR}/wheel" "${SCAN_DIR}/sdist" "${SCAN_DIR}/t3x"
+          unzip -q dist/*.whl -d "${SCAN_DIR}/wheel"
+          tar -xzf dist/*.tar.gz -C "${SCAN_DIR}/sdist"
+          unzip -q dist/t3x-team-share-*.zip -d "${SCAN_DIR}/t3x"
+          gitleaks dir --no-banner --redact --ignore-gitleaks-allow "${SCAN_DIR}/wheel"
+          gitleaks dir --no-banner --redact --ignore-gitleaks-allow "${SCAN_DIR}/sdist"
+          gitleaks dir --no-banner --redact --ignore-gitleaks-allow "${SCAN_DIR}/t3x"
+
+      - name: Verify installed wheel in isolated venv outside repo
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHEEL_PATH="$(ls "${GITHUB_WORKSPACE}"/dist/*.whl | head -n 1)"
+          VERIFY_SCRIPT="${GITHUB_WORKSPACE}/ci/verify_wheel.py"
+          VENV_DIR="${RUNNER_TEMP}/release-venv"
+          uv venv "${VENV_DIR}" --python 3.12
+          uv pip install --python "${VENV_DIR}/bin/python" "${WHEEL_PATH}"
+          cd "${RUNNER_TEMP}"
+          "${VENV_DIR}/bin/python" "${VERIFY_SCRIPT}" \
+            --require-installed-wheel \
+            --require-demo \
+            --expected-version "${{ steps.meta.outputs.version }}"
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum *.whl *.tar.gz t3x-team-share-*.zip > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist/
+          retention-days: 14
+
+  publish-pypi:
+    name: Publish to PyPI (Trusted Publishing)
+    needs: build-and-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/team-git
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist-all
+
+      - name: Stage Python distributions only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist-pypi
+          cp dist-all/*.whl dist-all/*.tar.gz dist-pypi/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-pypi/
+
+  github-release:
+    name: Create GitHub Release
+    needs: [build-and-verify, publish-pypi]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "${TAG}" \
+            dist/*.whl \
+            dist/*.tar.gz \
+            dist/t3x-team-share-*.zip \
+            dist/checksums.txt \
+            --title "team-git ${TAG}" \
+            --generate-notes

@@ -1,0 +1,242 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Quality & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --dev
+
+      - name: Ruff lint
+        run: uv run ruff check src tests ci
+
+      - name: Ruff format check
+        run: uv run ruff format --check src tests ci
+
+      - name: Verify public tree, relative doc links, and version sync
+        run: uv run python ci/verify_public_tree.py
+
+      - name: Verify 4-shard pytest partition
+        run: uv run python ci/verify_test_partition.py --strict
+
+      - name: Install pinned gitleaks (offline SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="$(grep -E '^GITLEAKS_VERSION=' ci/gitleaks-checksums.txt | cut -d= -f2)"
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          PINNED_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+${ARCHIVE}\$" ci/gitleaks-checksums.txt || true)"
+          if [ -z "${PINNED_LINE}" ]; then
+            echo "ERROR: missing offline-pinned SHA-256 for ${ARCHIVE} in ci/gitleaks-checksums.txt" >&2
+            exit 1
+          fi
+          TMP_DIR="$(mktemp -d)"
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          echo "${PINNED_LINE}" > "${TMP_DIR}/expected.sha256"
+          (cd "${TMP_DIR}" && sha256sum -c expected.sha256)
+          mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
+          chmod +x "${RUNNER_TEMP}/gitleaks-bin/gitleaks"
+          echo "${RUNNER_TEMP}/gitleaks-bin" >> "${GITHUB_PATH}"
+          VER="$("${RUNNER_TEMP}/gitleaks-bin/gitleaks" version | tr -d '[:space:]')"
+          test "${VER}" = "${GITLEAKS_VERSION}" || test "${VER}" = "v${GITLEAKS_VERSION}"
+
+      - name: Scan repository tree with gitleaks
+        run: gitleaks dir --no-banner --redact --ignore-gitleaks-allow .
+
+  plugin:
+    name: Optional T3 Extension Tests (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run T3 extension unit tests
+        run: node --test tests/test_t3x_plugin.mjs
+
+  pytest-shards:
+    name: Pytest (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [S1, S2, S3, S4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --dev
+
+      - name: Install pinned gitleaks (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="$(grep -E '^GITLEAKS_VERSION=' ci/gitleaks-checksums.txt | cut -d= -f2)"
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          TMP_DIR="$(mktemp -d)"
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          PINNED_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+${ARCHIVE}\$" ci/gitleaks-checksums.txt || true)"
+          if [ -z "${PINNED_LINE}" ]; then
+            echo "ERROR: missing offline-pinned SHA-256 for ${ARCHIVE} in ci/gitleaks-checksums.txt" >&2
+            exit 1
+          fi
+          echo "Verifying ${ARCHIVE} against offline-pinned ci/gitleaks-checksums.txt"
+          echo "${PINNED_LINE}" > "${TMP_DIR}/expected.sha256"
+          (cd "${TMP_DIR}" && sha256sum -c expected.sha256)
+          mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
+          chmod +x "${RUNNER_TEMP}/gitleaks-bin/gitleaks"
+          echo "${RUNNER_TEMP}/gitleaks-bin" >> "${GITHUB_PATH}"
+          VER="$("${RUNNER_TEMP}/gitleaks-bin/gitleaks" version | tr -d '[:space:]')"
+          test "${VER}" = "${GITLEAKS_VERSION}" || test "${VER}" = "v${GITLEAKS_VERSION}"
+
+      - name: Run shard ${{ matrix.shard }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t SHARD_FILES < <(uv run python ci/verify_test_partition.py --strict --files "${{ matrix.shard }}")
+          echo "Running shard ${{ matrix.shard }}: ${SHARD_FILES[*]}"
+          uv run pytest -n auto "${SHARD_FILES[@]}"
+
+  wheel-smoke:
+    name: Wheel Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install pinned gitleaks (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GITLEAKS_VERSION="$(grep -E '^GITLEAKS_VERSION=' ci/gitleaks-checksums.txt | cut -d= -f2)"
+          case "$(uname -s)" in
+            Linux)  OS="linux" ;;
+            Darwin) OS="darwin" ;;
+            *)      echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
+          esac
+          case "$(uname -m)" in
+            x86_64|amd64)  ARCH="x64" ;;
+            arm64|aarch64) ARCH="arm64" ;;
+            *)             echo "Unsupported arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          ARCHIVE="gitleaks_${GITLEAKS_VERSION}_${OS}_${ARCH}.tar.gz"
+          BASE_URL="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          TMP_DIR="$(mktemp -d)"
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
+          PINNED_LINE="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+${ARCHIVE}\$" ci/gitleaks-checksums.txt || true)"
+          if [ -z "${PINNED_LINE}" ]; then
+            echo "ERROR: missing offline-pinned SHA-256 for ${ARCHIVE} in ci/gitleaks-checksums.txt" >&2
+            exit 1
+          fi
+          echo "${PINNED_LINE}" > "${TMP_DIR}/expected.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${TMP_DIR}" && sha256sum -c expected.sha256)
+          else
+            (cd "${TMP_DIR}" && shasum -a 256 -c expected.sha256)
+          fi
+          mkdir -p "${RUNNER_TEMP}/gitleaks-bin"
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${RUNNER_TEMP}/gitleaks-bin" gitleaks
+          chmod +x "${RUNNER_TEMP}/gitleaks-bin/gitleaks"
+          echo "${RUNNER_TEMP}/gitleaks-bin" >> "${GITHUB_PATH}"
+          VER="$("${RUNNER_TEMP}/gitleaks-bin/gitleaks" version | tr -d '[:space:]')"
+          test "${VER}" = "${GITLEAKS_VERSION}" || test "${VER}" = "v${GITLEAKS_VERSION}"
+
+      - name: Install pinned gitleaks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verLine = (Select-String -Path ci/gitleaks-checksums.txt -Pattern '^GITLEAKS_VERSION=(.+)$').Matches[0].Groups[1].Value.Trim()
+          $archive = "gitleaks_${verLine}_windows_x64.zip"
+          $baseUrl = "https://github.com/gitleaks/gitleaks/releases/download/v${verLine}"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "gitleaks-dl"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $zipPath = Join-Path $tmpDir $archive
+          Invoke-WebRequest -Uri "${baseUrl}/${archive}" -OutFile $zipPath
+
+          $pattern = "^([0-9a-fA-F]{64})\s+$([regex]::Escape($archive))$"
+          $pinned = Select-String -Path ci/gitleaks-checksums.txt -Pattern $pattern
+          if (-not $pinned) {
+            throw "Missing offline-pinned SHA-256 for ${archive} in ci/gitleaks-checksums.txt"
+          }
+          $expected = $pinned.Matches[0].Groups[1].Value.ToLowerInvariant()
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for ${archive}: expected ${expected}, got ${actual}" }
+
+          $binDir = Join-Path $env:RUNNER_TEMP "gitleaks-bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Expand-Archive -Path $zipPath -DestinationPath $binDir -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          $gotVer = (& (Join-Path $binDir "gitleaks.exe") version).Trim()
+          if ($gotVer -ne $verLine -and $gotVer -ne "v${verLine}") { throw "Unexpected gitleaks version: $gotVer" }
+
+      - name: Build wheel
+        run: uv build --wheel --out-dir dist
+
+      - name: Install wheel outside repo and run smoke checks (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHEEL_PATH="$(ls "${GITHUB_WORKSPACE}"/dist/*.whl | head -n 1)"
+          VERIFY_SCRIPT="${GITHUB_WORKSPACE}/ci/verify_wheel.py"
+          VENV_DIR="${RUNNER_TEMP}/wheel-venv"
+          uv venv "${VENV_DIR}" --python 3.12
+          uv pip install --python "${VENV_DIR}/bin/python" "${WHEEL_PATH}"
+          cd "${RUNNER_TEMP}"
+          "${VENV_DIR}/bin/python" "${VERIFY_SCRIPT}" --require-installed-wheel --require-demo
+
+      - name: Install wheel outside repo and run smoke checks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $wheel = (Get-ChildItem -Path (Join-Path $env:GITHUB_WORKSPACE "dist") -Filter "*.whl" | Select-Object -First 1).FullName
+          $verifyScript = Join-Path $env:GITHUB_WORKSPACE "ci\verify_wheel.py"
+          $venvDir = Join-Path $env:RUNNER_TEMP "wheel-venv"
+          uv venv $venvDir --python 3.12
+          $venvPy = Join-Path $venvDir "Scripts\python.exe"
+          uv pip install --python $venvPy $wheel
+          Set-Location $env:RUNNER_TEMP
+          & $venvPy $verifyScript --require-installed-wheel --require-demo

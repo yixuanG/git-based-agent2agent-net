@@ -1,0 +1,54 @@
+# Four-shard pytest partition for CI (see ci/verify_test_partition.py).
+# Every non-opt-in test file under tests/ MUST appear in exactly one shard.
+
+[meta]
+schema_version = 1
+# Explicit opt-in tests excluded from default CI shards (e.g., macOS live sandbox probe).
+opt_in_excluded = [
+    "tests/test_live_readonly_smoke.py",
+]
+
+[shards.S1]
+description = "Adapters (claude_code, codex, antigravity, t3), scope, and reconcile"
+files = [
+    "tests/test_scope_state_and_claude.py",
+    "tests/test_codex_and_reconcile.py",
+    "tests/test_t3_bundle_delta_search_fork.py",
+    "tests/test_antigravity_adapter.py",
+    "tests/test_antigravity_reconcile.py",
+]
+
+[shards.S2]
+description = "Security gate, path policy, redaction, signing, git plumbing/verify, and join protocol"
+files = [
+    "tests/test_security_and_paths.py",
+    "tests/test_git_plumbing_and_verify.py",
+    "tests/test_join_protocol.py",
+    "tests/test_join_isolation.py",
+    "tests/test_v14_hardening_core.py",
+]
+
+[shards.S3]
+description = "Service layer, state, crash/race, thread locks, offline discard, deleted refs, and regressions"
+files = [
+    "tests/test_e2e_service_and_10priv1pub.py",
+    "tests/test_projects_management.py",
+    "tests/test_v13_crash_and_race.py",
+    "tests/test_v13_deleted_ref.py",
+    "tests/test_v13_offline_discard.py",
+    "tests/test_v13_thread_lock.py",
+    "tests/test_health_audit_regressions.py",
+    "tests/test_review3_review4_regressions.py",
+    "tests/test_v14_hardening_service.py",
+    "tests/test_v14_foundation.py",
+]
+
+[shards.S4]
+description = "CLI, MCP, static export, feed --html, scheduler, demo, and non-T3 wheel E2E"
+files = [
+    "tests/test_cli_mcp_export_scheduler.py",
+    "tests/test_v14_service_cli_demo.py",
+    "tests/test_v14_e2e_non_t3.py",
+    "tests/test_v14_security_invariants.py",
+    "tests/test_v14_prerelease.py",
+]
