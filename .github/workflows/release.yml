@@ -71,9 +71,16 @@ jobs:
           uv run python ci/verify_public_tree.py
           uv run python ci/verify_test_partition.py --strict
 
+      # Scan exactly the tracked files: the workspace also holds the runner's .venv and caches,
+      # whose third-party test fixtures are not part of this repository.
       - name: Scan repository tree and full Git history with gitleaks
+        shell: bash
         run: |
-          gitleaks dir --no-banner --redact --ignore-gitleaks-allow .
+          set -euo pipefail
+          TREE_DIR="${RUNNER_TEMP}/tracked-tree"
+          mkdir -p "${TREE_DIR}"
+          git archive --format=tar HEAD | tar -x -C "${TREE_DIR}"
+          gitleaks dir --no-banner --redact --ignore-gitleaks-allow "${TREE_DIR}"
           gitleaks git --no-banner --redact --ignore-gitleaks-allow .
 
       - name: Build Python wheel and sdist
