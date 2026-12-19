@@ -206,5 +206,6 @@ jobs:
             dist/*.tar.gz \
             dist/t3x-team-share-*.zip \
             dist/checksums.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "team-git ${TAG}" \
             --generate-notes
